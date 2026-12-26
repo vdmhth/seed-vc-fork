@@ -3,20 +3,35 @@ import sys
 os.environ['HF_HUB_CACHE'] = './checkpoints/hf_cache'
 import torch
 import torch.multiprocessing as mp
-import random
-import librosa
 import yaml
 import argparse
+import csv
+import hashlib
+import json
+import time
 import torchaudio
 import torchaudio.compliance.kaldi as kaldi
-import glob
-from tqdm import tqdm
 import shutil
 
 from modules.commons import recursive_munch, build_model, load_checkpoint
 from optimizers import build_optimizer
 from data.ft_dataset import build_ft_dataloader
-from hf_utils import load_custom_model_from_hf
+from hf_utils import load_custom_model_from_hf, model_name_or_dir
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def save_atomic(state, path):
+    """A stop in the middle of a save must not destroy the previous file."""
+    torch.save(state, path + '.tmp')
+    os.replace(path + '.tmp', path)
+
 
 class Trainer:
     def __init__(self,
@@ -30,10 +45,23 @@ class Trainer:
                  save_interval=500,
                  max_epochs=1000,
                  device="cuda:0",
+                 filelist=None,
+                 val_filelists=(),
+                 val_interval=0,
+                 milestones=0,
+                 lr=1e-5,
+                 seed=1806,
+                 log_dir=None,
+                 time_limit_min=0.0,
                  ):
+        self.start_time = time.time()
+        self.time_limit = time_limit_min * 60
+        self.seed = seed
+        self.milestones = milestones
+        self.val_interval = val_interval
         self.device = device
         config = yaml.safe_load(open(config_path))
-        self.log_dir = os.path.join(config['log_dir'], run_name)
+        self.log_dir = os.path.join(log_dir or config['log_dir'], run_name)
         os.makedirs(self.log_dir, exist_ok=True)
         # copy config file to log dir
         shutil.copyfile(config_path, os.path.join(self.log_dir, os.path.basename(config_path)))
@@ -56,7 +84,16 @@ class Trainer:
             self.sr,
             batch_size=batch_size,
             num_workers=num_workers,
+            filelist=filelist,
+            seed=seed,
         )
+        self.batch_size = batch_size
+        self.val_dataloaders = {
+            os.path.splitext(os.path.basename(path))[0]: build_ft_dataloader(
+                data_dir, preprocess_params['spect_params'], self.sr, batch_size=batch_size,
+                num_workers=num_workers, filelist=path, shuffle=False)
+            for path in val_filelists
+        }
         self.f0_condition = config['model_params']['DiT'].get('f0_condition', False)
         self.build_sv_model(device, config)
         self.build_semantic_fn(device, config)
@@ -67,9 +104,10 @@ class Trainer:
 
         scheduler_params = {
             "warmup_steps": 0,
-            "base_lr": 0.00001,
+            "base_lr": lr,
         }
 
+        self.ema_loss = None
         self.model_params = recursive_munch(config['model_params'])
         self.model = build_model(self.model_params, stage='DiT')
 
@@ -80,42 +118,51 @@ class Trainer:
         self.optimizer = build_optimizer({key: self.model[key] for key in self.model},
                                          lr=float(scheduler_params['base_lr']))
 
-        if pretrained_ckpt_path is None:
-            # find latest checkpoint
-            available_checkpoints = glob.glob(os.path.join(self.log_dir, "DiT_epoch_*_step_*.pth"))
-            if len(available_checkpoints) > 0:
-                latest_checkpoint = max(
-                    available_checkpoints, key=lambda x: int(x.split("_")[-1].split(".")[0])
-                )
-                earliest_checkpoint = min(
-                    available_checkpoints, key=lambda x: int(x.split("_")[-1].split(".")[0])
-                )
-                # delete the earliest checkpoint if we have more than 2
-                if (
-                    earliest_checkpoint != latest_checkpoint
-                    and len(available_checkpoints) > 2
-                ):
-                    os.remove(earliest_checkpoint)
-                    print(f"Removed {earliest_checkpoint}")
-            elif config.get('pretrained_model', ''):
-                latest_checkpoint = load_custom_model_from_hf("Plachta/Seed-VC", config['pretrained_model'], None)
+        self.epoch, self.iters, self.batches_done = 0, 0, 0
+        self.last_path = os.path.join(self.log_dir, 'last.pth')
+        settings = {
+            'batch_size': batch_size, 'lr': lr, 'seed': seed, 'clips': len(self.train_dataloader.dataset),
+            'filelist_sha256': file_sha256(filelist) if filelist else None,
+        }
+        if os.path.exists(self.last_path):
+            self.resume(settings)
+        else:
+            if pretrained_ckpt_path is None and config.get('pretrained_model', ''):
+                pretrained_ckpt_path = load_custom_model_from_hf("Plachta/Seed-VC", config['pretrained_model'], None)
+            if pretrained_ckpt_path is None:
+                print("No pretrained checkpoint, training from scratch.")
             else:
-                latest_checkpoint = ""
-        else:
-            assert os.path.exists(pretrained_ckpt_path), f"Pretrained checkpoint {pretrained_ckpt_path} not found"
-            latest_checkpoint = pretrained_ckpt_path
+                self.load_pretrained(pretrained_ckpt_path)
+            with open(os.path.join(self.log_dir, 'settings.json'), 'w') as f:
+                json.dump({**settings, 'pretrained': pretrained_ckpt_path, 'max_steps': steps}, f, indent=1)
+        self.settings = settings
 
-        if os.path.exists(latest_checkpoint):
-            self.model, self.optimizer, self.epoch, self.iters = load_checkpoint(
-                self.model, self.optimizer, latest_checkpoint,
-                load_only_params=True,
-                ignore_modules=[],
-                is_distributed=False
-            )
-            print(f"Loaded checkpoint from {latest_checkpoint}")
-        else:
-            self.epoch, self.iters = 0, 0
-            print("Failed to load any checkpoint, training from scratch.")
+    def load_pretrained(self, path):
+        assert os.path.exists(path), f"Pretrained checkpoint {path} not found"
+        # load_checkpoint() uses strict=False, so check first that every weight is really in the file
+        net = torch.load(path, map_location='cpu')['net']
+        absent = [f'{key}.{name}' for key in self.model for name, param in self.model[key].named_parameters()
+                  if getattr(net[key].get(name, net[key].get('module.' + name)), 'shape', None) != param.shape]
+        if absent:
+            raise RuntimeError(f"{len(absent)} weights missing from {path}: {absent[:5]}")
+        load_checkpoint(self.model, self.optimizer, path, load_only_params=True, ignore_modules=[],
+                        is_distributed=False)
+        print(f"Loaded pretrained checkpoint {path}")
+
+    def resume(self, settings):
+        state = torch.load(self.last_path, map_location='cpu')
+        changed = {k: (state['settings'].get(k), v) for k, v in settings.items() if state['settings'].get(k) != v}
+        if changed:
+            raise ValueError(f"{self.last_path} was trained with other settings (saved, now): {changed}")
+        for key in self.model:
+            self.model[key].load_state_dict(state['net'][key])
+        for key, value in state['optimizer']:
+            self.optimizer.optimizers[key].load_state_dict(value)
+        for key, value in state['scheduler']:
+            self.optimizer.schedulers[key].load_state_dict(value)
+        self.epoch, self.iters, self.batches_done = state['epoch'], state['iters'], state['batches_done']
+        self.ema_loss = state['ema_loss']
+        print(f"Resumed {self.last_path} at step {self.iters}, epoch {self.epoch}, batch {self.batches_done}")
 
     def build_sv_model(self, device, config):
         from modules.campplus.DTDNN import CAMPPlus
@@ -147,7 +194,7 @@ class Trainer:
         vocoder_name = config['model_params']['vocoder'].get('name', None)
         if vocoder_type == 'bigvgan':
             from modules.bigvgan import bigvgan
-            self.bigvgan_model = bigvgan.BigVGAN.from_pretrained(vocoder_name, use_cuda_kernel=False)
+            self.bigvgan_model = bigvgan.BigVGAN.from_pretrained(model_name_or_dir(vocoder_name), use_cuda_kernel=False)
             self.bigvgan_model.remove_weight_norm()
             self.bigvgan_model = self.bigvgan_model.eval().to(device)
             vocoder_fn = self.bigvgan_model
@@ -170,7 +217,7 @@ class Trainer:
         speech_tokenizer_type = config['model_params']['speech_tokenizer'].get('type', 'cosyvoice')
         if speech_tokenizer_type == 'whisper':
             from transformers import AutoFeatureExtractor, WhisperModel
-            whisper_model_name = config['model_params']['speech_tokenizer']['name']
+            whisper_model_name = model_name_or_dir(config['model_params']['speech_tokenizer']['name'])
             self.whisper_model = WhisperModel.from_pretrained(whisper_model_name).to(device)
             self.whisper_feature_extractor = AutoFeatureExtractor.from_pretrained(whisper_model_name)
             # remove decoder to save memory
@@ -182,6 +229,7 @@ class Trainer:
                     return_tensors="pt",
                     return_attention_mask=True,
                     sampling_rate=16000,
+                    device=device,
                 )
                 ori_input_features = self.whisper_model._mask_input_features(
                     ori_inputs.input_features, attention_mask=ori_inputs.attention_mask
@@ -231,7 +279,7 @@ class Trainer:
             raise ValueError(f"Unsupported speech tokenizer type: {speech_tokenizer_type}")
         self.semantic_fn = semantic_fn
 
-    def train_one_step(self, batch):
+    def compute_loss(self, batch):
         waves, mels, wave_lengths, mel_input_length = batch
 
         B = waves.size(0)
@@ -329,6 +377,10 @@ class Trainer:
             (alt_commitment_loss + ori_commitment_loss) * 0.05 +
             (ori_codebook_loss + alt_codebook_loss) * 0.15
         )
+        return loss, loss_total
+
+    def train_one_step(self, batch):
+        loss, loss_total = self.compute_loss(batch)
 
         self.optimizer.zero_grad()
         loss_total.backward()
@@ -341,61 +393,103 @@ class Trainer:
 
         return loss.detach().item()
 
-    def train_one_epoch(self):
+    @torch.no_grad()
+    def validate(self):
+        """Loss on fixed clips with fixed noise, so values are comparable between steps."""
+        _ = [self.model[key].eval() for key in self.model]
+        row = {'step': self.iters}
+        with torch.random.fork_rng(devices=[self.device] if 'cuda' in self.device else []):
+            for name, loader in self.val_dataloaders.items():
+                total, count = 0.0, 0
+                for i, batch in enumerate(loader):
+                    torch.manual_seed(self.seed + i)
+                    batch = [b.to(self.device) for b in batch]
+                    total += self.compute_loss(batch)[0].item() * len(batch[0])
+                    count += len(batch[0])
+                row[name] = total / count
         _ = [self.model[key].train() for key in self.model]
-        for i, batch in enumerate(tqdm(self.train_dataloader)):
-            batch = [b.to(self.device) for b in batch]
+        print('validation', row)
+        self.write_row('val_loss.csv', row)
+
+    def write_row(self, name, row):
+        path = os.path.join(self.log_dir, name)
+        new = not os.path.exists(path)
+        with open(path, 'a', newline='') as f:
+            writer = csv.DictWriter(f, list(row))
+            if new:
+                writer.writeheader()
+            writer.writerow(row)
+
+    def save_last(self):
+        """Everything needed to continue. One file, overwritten each time."""
+        save_atomic({
+            'net': {key: self.model[key].state_dict() for key in self.model},
+            'optimizer': self.optimizer.state_dict(),
+            'scheduler': self.optimizer.scheduler_state_dict(),
+            'iters': self.iters,
+            'epoch': self.epoch,
+            'batches_done': self.batches_done,
+            'ema_loss': self.ema_loss,
+            'settings': self.settings,
+        }, self.last_path)
+        print(f"Saved {self.last_path} at step {self.iters}")
+
+    def save_weights(self, name):
+        """Weights only, enough for inference and about a third of the size of last.pth."""
+        path = os.path.join(self.log_dir, name)
+        save_atomic({'net': {key: self.model[key].state_dict() for key in self.model}}, path)
+        print(f"Saved {path}")
+
+    def out_of_time(self):
+        return self.time_limit and time.time() - self.start_time > self.time_limit
+
+    def train_one_epoch(self):
+        """Returns False when the run should stop."""
+        _ = [self.model[key].train() for key in self.model]
+        self.train_dataloader.sampler.set_position(self.epoch, self.batches_done * self.batch_size)
+        for batch in self.train_dataloader:
+            batch = [b.to(self.device, non_blocking=True) for b in batch]
             loss = self.train_one_step(batch)
             self.ema_loss = (
                 self.ema_loss * self.loss_smoothing_rate + loss * (1 - self.loss_smoothing_rate)
-                if self.iters > 0 else loss
+                if self.ema_loss is not None else loss
             )
-            if self.iters % self.log_interval == 0:
-                print(f"epoch {self.epoch}, step {self.iters}, loss: {self.ema_loss}")
             self.iters += 1
+            self.batches_done += 1
+            if self.iters % self.log_interval == 0:
+                lr = self.optimizer.optimizers['cfm'].param_groups[0]['lr']
+                speed = (self.iters - self.first_iter) / (time.time() - self.loop_start)
+                print(f"epoch {self.epoch}, step {self.iters}/{self.max_steps}, loss {self.ema_loss:.4f}, "
+                      f"lr {lr:.3e}, {speed:.2f} it/s", flush=True)
+                self.write_row('train_loss.csv', {'step': self.iters, 'loss_ema': self.ema_loss, 'lr': lr})
 
-            if self.iters >= self.max_steps:
-                break
-
-            if self.iters % self.save_interval == 0:
-                print('Saving..')
-                state = {
-                    'net': {key: self.model[key].state_dict() for key in self.model},
-                    'optimizer': self.optimizer.state_dict(),
-                    'scheduler': self.optimizer.scheduler_state_dict(),
-                    'iters': self.iters,
-                    'epoch': self.epoch,
-                }
-                save_path = os.path.join(
-                    self.log_dir,
-                    f'DiT_epoch_{self.epoch:05d}_step_{self.iters:05d}.pth'
-                )
-                torch.save(state, save_path)
-
-                # find all checkpoints and remove old ones
-                checkpoints = glob.glob(os.path.join(self.log_dir, 'DiT_epoch_*.pth'))
-                if len(checkpoints) > 2:
-                    checkpoints.sort(key=lambda x: int(x.split('_')[-1].split('.')[0]))
-                    for cp in checkpoints[:-2]:
-                        os.remove(cp)
+            done = self.iters >= self.max_steps
+            if self.val_dataloaders and self.val_interval and (done or self.iters % self.val_interval == 0):
+                self.validate()
+            if self.milestones and self.iters % self.milestones == 0 and not done:
+                self.save_weights(f'step_{self.iters:06d}.pth')
+            if done or self.iters % self.save_interval == 0 or self.out_of_time():
+                self.save_last()
+            if done:
+                return False
+            if self.out_of_time():
+                print(f"Time limit reached at step {self.iters}. Run the same command to continue.")
+                return False
+        self.epoch += 1
+        self.batches_done = 0
+        return True
 
     def train(self):
-        self.ema_loss = 0
         self.loss_smoothing_rate = 0.99
-        for epoch in range(self.n_epochs):
-            self.epoch = epoch
-            self.train_one_epoch()
-            if self.iters >= self.max_steps:
-                break
-
-        print('Saving final model..')
-        state = {
-            'net': {key: self.model[key].state_dict() for key in self.model},
-        }
-        os.makedirs(self.log_dir, exist_ok=True)
-        save_path = os.path.join(self.log_dir, 'ft_model.pth')
-        torch.save(state, save_path)
-        print(f"Final model saved at {save_path}")
+        # a resumed run gets new noise instead of repeating the noise from step 0
+        torch.manual_seed(self.seed + self.iters)
+        if self.iters == 0 and self.val_dataloaders and self.val_interval:
+            self.validate()
+        self.first_iter, self.loop_start = self.iters, time.time()
+        while self.iters < self.max_steps and self.epoch < self.n_epochs and self.train_one_epoch():
+            pass
+        if self.iters >= self.max_steps or self.epoch >= self.n_epochs:
+            self.save_weights('ft_model.pth')
 
 
 def main(args):
@@ -409,7 +503,15 @@ def main(args):
         max_epochs=args.max_epochs,
         save_interval=args.save_every,
         num_workers=args.num_workers,
-        device=args.device
+        device=args.device,
+        filelist=args.filelist,
+        val_filelists=args.val_filelists,
+        val_interval=args.val_every,
+        milestones=args.milestone_every,
+        lr=args.lr,
+        seed=args.seed,
+        log_dir=args.log_dir,
+        time_limit_min=args.time_limit_min,
     )
     trainer.train()
     
@@ -421,17 +523,28 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=str, default='./configs/presets/config_dit_mel_seed_uvit_xlsr_tiny.yml')
     parser.add_argument('--pretrained-ckpt', type=str, default=None)
-    parser.add_argument('--dataset-dir', type=str, default='/path/to/dataset')
+    parser.add_argument('--dataset-dir', type=str, default=None,
+                        help='Folder of clips; the base folder for relative paths when --filelist is given')
     parser.add_argument('--run-name', type=str, default='my_run')
     parser.add_argument('--batch-size', type=int, default=2)
     parser.add_argument('--max-steps', type=int, default=1000)
     parser.add_argument('--max-epochs', type=int, default=1000)
     parser.add_argument('--save-every', type=int, default=500)
     parser.add_argument('--num-workers', type=int, default=0)
+    parser.add_argument('--filelist', type=str, default=None, help='Train on exactly these files, one path per line')
+    parser.add_argument('--val-filelists', type=str, nargs='*', default=[], help='Each file is reported as its own column')
+    parser.add_argument('--val-every', type=int, default=0, help='Also runs before the first step. 0 = no validation')
+    parser.add_argument('--milestone-every', type=int, default=0, help='Keep weights-only checkpoints. 0 = none')
+    parser.add_argument('--lr', type=float, default=1e-5)
+    parser.add_argument('--seed', type=int, default=1806)
+    parser.add_argument('--log-dir', type=str, default=None, help='Overrides log_dir of the config')
+    parser.add_argument('--time-limit-min', type=float, default=0, help='Save and stop after this long. 0 = no limit')
     parser.add_argument("--gpu", type=int, help="Which GPU id to use", default=0)
     args = parser.parse_args()
+    if not args.dataset_dir and not args.filelist:
+        parser.error('give --dataset-dir or --filelist')
     if torch.backends.mps.is_available():
         args.device = "mps"
     else:
-        args.device = f"cuda:{args.gpu}" if args.gpu else "cuda:0"
+        args.device = f"cuda:{args.gpu}" if torch.cuda.is_available() else "cpu"
     main(args)

@@ -4,7 +4,10 @@ import torch.nn as nn
 from torch.nn import functional as F
 from modules.commons import sequence_mask
 import numpy as np
-from dac.nn.quantize import VectorQuantize
+try:
+    from dac.nn.quantize import VectorQuantize
+except ImportError:  # only needed when vector_quantize is true
+    VectorQuantize = None
 
 # f0_bin = 256
 f0_max = 1100.0

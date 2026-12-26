@@ -1,35 +1,46 @@
-import torch
+import os
+import random
+
 import librosa
 import numpy as np
-import random
-import os
-from torch.utils.data import DataLoader
-from modules.audio import mel_spectrogram
+import torch
 
+from modules.audio import mel_spectrogram
 
 duration_setting = {
     "min": 1.0,
     "max": 30.0,
 }
-# assume single speaker
-def to_mel_fn(wave, mel_fn_args):
-    return mel_spectrogram(wave, **mel_fn_args)
+AUDIO_EXT = (".wav", ".mp3", ".flac", ".ogg", ".m4a", ".opus")
+
+
+def read_filelist(filelist, data_path):
+    """One path per line, absolute or relative to data_path. Every file must exist."""
+    with open(filelist, encoding="utf-8") as f:
+        files = [os.path.join(data_path or "", line.strip()) for line in f if line.strip()]
+    missing = [p for p in files if not os.path.isfile(p)]
+    if missing:
+        raise FileNotFoundError(f"{len(missing)}/{len(files)} files of {filelist} not found, e.g. {missing[:3]}")
+    if len(set(files)) != len(files):
+        raise ValueError(f"{filelist} has duplicate lines")
+    return files
+
 
 class FT_Dataset(torch.utils.data.Dataset):
-    def __init__(
-        self,
-        data_path,
-        spect_params,
-        sr=22050,
-        batch_size=1,
-    ):
-        self.data_path = data_path
-        self.data = []
-        for root, _, files in os.walk(data_path):
-            for file in files:
-                if file.endswith((".wav", ".mp3", ".flac", ".ogg", ".m4a", ".opus")):
-                    self.data.append(os.path.join(root, file))
+    """Clips of any sample rate; librosa resamples them to `sr` on load.
 
+    With strict=True (used with filelists) an unreadable or out-of-range clip stops the run
+    instead of being silently replaced by a random one."""
+
+    def __init__(self, data_path, spect_params, sr=22050, batch_size=1, filelist=None, strict=False):
+        if filelist:
+            self.data = read_filelist(filelist, data_path)
+        else:
+            self.data = []
+            for root, _, files in os.walk(data_path):
+                self.data += [os.path.join(root, f) for f in files if f.endswith(AUDIO_EXT)]
+            self.data.sort()
+        self.strict = strict
         self.sr = sr
         self.mel_fn_args = {
             "n_fft": spect_params['n_fft'],
@@ -43,42 +54,65 @@ class FT_Dataset(torch.utils.data.Dataset):
         }
 
         assert len(self.data) != 0
-        while len(self.data) < batch_size:
-            self.data += self.data
+        if not strict:
+            while len(self.data) < batch_size:
+                self.data += self.data
 
     def __len__(self):
         return len(self.data)
 
     def __getitem__(self, idx):
-        idx = idx % len(self.data)
-        wav_path = self.data[idx]
+        wav_path = self.data[idx % len(self.data)]
         try:
-            speech, orig_sr = librosa.load(wav_path, sr=self.sr)
+            speech, _ = librosa.load(wav_path, sr=self.sr)
         except Exception as e:
+            if self.strict:
+                raise RuntimeError(f"cannot read {wav_path}") from e
             print(f"Failed to load wav file with error {e}")
-            return self.__getitem__(random.randint(0, len(self)))
-        if len(speech) < self.sr * duration_setting["min"] or len(speech) > self.sr * duration_setting["max"]:
+            return self[random.randrange(len(self))]
+        if not self.sr * duration_setting["min"] <= len(speech) <= self.sr * duration_setting["max"]:
+            if self.strict:
+                raise ValueError(f"{wav_path} is {len(speech) / self.sr:.2f} s, outside {duration_setting}")
             print(f"Audio {wav_path} is too short or too long, skipping")
-            return self.__getitem__(random.randint(0, len(self)))
-        if orig_sr != self.sr:
-            speech = librosa.resample(speech, orig_sr, self.sr)
+            return self[random.randrange(len(self))]
 
-        wave = torch.from_numpy(speech).float().unsqueeze(0)
-        mel = to_mel_fn(wave, self.mel_fn_args).squeeze(0)
-
-        return wave.squeeze(0), mel
+        wave = torch.from_numpy(speech).float()
+        mel = mel_spectrogram(wave.unsqueeze(0), **self.mel_fn_args).squeeze(0)
+        return wave, mel
 
 
-def build_ft_dataloader(data_path, spect_params, sr, batch_size=1, num_workers=0):
-    dataset = FT_Dataset(data_path, spect_params, sr, batch_size)
-    dataloader = torch.utils.data.DataLoader(
+class ResumableSampler(torch.utils.data.Sampler):
+    """Shuffles with seed + epoch, and can start inside an epoch after a resume."""
+
+    def __init__(self, n, seed):
+        self.n, self.seed, self.epoch, self.skip = n, seed, 0, 0
+
+    def set_position(self, epoch, skip=0):
+        self.epoch, self.skip = epoch, skip
+
+    def __iter__(self):
+        g = torch.Generator().manual_seed(self.seed + self.epoch)
+        return iter(torch.randperm(self.n, generator=g).tolist()[self.skip:])
+
+    def __len__(self):
+        return self.n - self.skip
+
+
+def build_ft_dataloader(data_path, spect_params, sr, batch_size=1, num_workers=0, filelist=None,
+                        seed=None, shuffle=True):
+    dataset = FT_Dataset(data_path, spect_params, sr, batch_size, filelist, strict=filelist is not None)
+    sampler = ResumableSampler(len(dataset), seed) if shuffle and seed is not None else None
+    return torch.utils.data.DataLoader(
         dataset,
         batch_size=batch_size,
-        shuffle=True,
+        shuffle=shuffle and sampler is None,
+        sampler=sampler,
         num_workers=num_workers,
         collate_fn=collate,
+        pin_memory=torch.cuda.is_available(),
+        prefetch_factor=4 if num_workers else None,
     )
-    return dataloader
+
 
 def collate(batch):
     batch_size = len(batch)
@@ -106,21 +140,3 @@ def collate(batch):
         wave_lengths[bid] = wave.size(0)
 
     return waves, mels, wave_lengths, mel_lengths
-
-if __name__ == "__main__":
-    data_path = "./example/reference"
-    sr = 22050
-    spect_params = {
-        "n_fft": 1024,
-        "win_length": 1024,
-        "hop_length": 256,
-        "n_mels": 80,
-        "fmin": 0,
-        "fmax": 8000,
-    }
-    dataloader = build_ft_dataloader(data_path, spect_params, sr, batch_size=2, num_workers=0)
-    for idx, batch in enumerate(dataloader):
-        wave, mel, wave_lengths, mel_lengths = batch
-        print(wave.shape, mel.shape)
-        if idx == 10:
-            break

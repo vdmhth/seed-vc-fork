@@ -21,7 +21,7 @@ import torchaudio
 import librosa
 from modules.commons import str2bool
 
-from hf_utils import load_custom_model_from_hf
+from hf_utils import load_custom_model_from_hf, model_name_or_dir
 
 
 # Load model and configuration
@@ -97,7 +97,7 @@ def load_models(args):
 
     if vocoder_type == 'bigvgan':
         from modules.bigvgan import bigvgan
-        bigvgan_name = model_params.vocoder.name
+        bigvgan_name = model_name_or_dir(model_params.vocoder.name)
         bigvgan_model = bigvgan.BigVGAN.from_pretrained(bigvgan_name, use_cuda_kernel=False)
         # remove weight norm in the model and set to eval mode
         bigvgan_model.remove_weight_norm()
@@ -133,7 +133,7 @@ def load_models(args):
     if speech_tokenizer_type == 'whisper':
         # whisper
         from transformers import AutoFeatureExtractor, WhisperModel
-        whisper_name = model_params.speech_tokenizer.name
+        whisper_name = model_name_or_dir(model_params.speech_tokenizer.name)
         whisper_model = WhisperModel.from_pretrained(whisper_name, torch_dtype=torch.float16).to(device)
         del whisper_model.decoder
         whisper_feature_extractor = AutoFeatureExtractor.from_pretrained(whisper_name)
