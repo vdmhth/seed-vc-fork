@@ -1,5 +1,6 @@
 import os
 import random
+from concurrent.futures import ThreadPoolExecutor
 
 import librosa
 import numpy as np
@@ -18,7 +19,9 @@ def read_filelist(filelist, data_path):
     """One path per line, absolute or relative to data_path. Every file must exist."""
     with open(filelist, encoding="utf-8") as f:
         files = [os.path.join(data_path or "", line.strip()) for line in f if line.strip()]
-    missing = [p for p in files if not os.path.isfile(p)]
+    # stat calls are slow on network drives, one after another they take minutes for 20k+ files
+    with ThreadPoolExecutor(32) as pool:
+        missing = [p for p, ok in zip(files, pool.map(os.path.isfile, files)) if not ok]
     if missing:
         raise FileNotFoundError(f"{len(missing)}/{len(files)} files of {filelist} not found, e.g. {missing[:3]}")
     if len(set(files)) != len(files):
